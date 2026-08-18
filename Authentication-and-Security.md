@@ -1,0 +1,627 @@
+# Authentication & Security
+
+As-built reference for how TokenScope authenticates callers and defends its data.
+Names the exact mechanisms, env vars, headers, and cookies in the shipped code.
+System shape: [Architecture](Architecture). Endpoint detail: [API Reference](API-Reference).
+
+> Deployment-specific values (real hostnames, the upstream WAF, environment
+> switches) are illustrated generically here; the Insight instance's specifics
+> live in your deployment's own configuration.
+
+## Trust boundaries
+
+Four caller classes, four authentication mechanisms — each carries a different kind of trust.
+
+| Caller | Mechanism | Notes |
+|---|---|---|
+| **Browser users** (developer / manager / region admin / global finance / platform admin) | Entra OIDC cookie (`nuxt-oidc-auth`) + per-request DB enrichment | Only path that can read "my projects"/consumption or change attribution |
+| **MCP / CLI clients** (Claude Code) | **OAuth 2.1** (PKCE) — `tokenscope.read`+`tag` for the MCP tools; `tokenscope.emit` for ingest | One browser consent grants read+tag; device emit is provisioned via a secret-isolating handoff (`provision_emit` → `/setup/redeem`). Replaced the retired setup-token enrolment (PR #38). |
+| **Internal schedulers / workers** | **HMAC-SHA256** request signature | Key separate from the user-session HMAC key |
+| **Telemetry → Azure** | App-level **Managed Identity** bearer, `monitor.azure.com/.default` | Write-only, narrow-scope, same token every session — Azure never sees a TokenScope token |
+
+```mermaid
+flowchart TB
+    subgraph Browser["Browser user"]
+        U[Developer / Manager / Region admin / Global finance / Platform admin]
+    end
+    subgraph CLI["Claude Code CLI"]
+        C[claude binary + plugin]
+    end
+    subgraph Sched["Internal scheduler"]
+        W[Container Apps cron jobs]
+    end
+
+    WAF["Upstream WAF / edge<br/>(public entrypoint)"]
+    subgraph App["TokenScope (Container App, internal ingress / private VIP)"]
+        FD["require-front-door middleware<br/>(inert when no AZURE_FRONT_DOOR_ID)"]
+        OIDC["nuxt-oidc-auth cookie<br/>+ DB enrichment"]
+        RBAC["requireRole / requireRegionScope<br/>+ scope predicates"]
+        HMACI["verifyInternalRequest<br/>X-Internal-Signature"]
+        OAUTH["/api/v1/mcp + /oauth/*<br/>OAuth 2.1 (read/tag)"]
+        SETUP["/setup/redeem<br/>handoff-is-auth"]
+        BEARER["/bearer<br/>MI token mint"]
+        RLS[(Postgres + RLS GUCs)]
+    end
+    AZ["Azure Monitor (OTLP ingest)"]
+
+    U -->|HTTPS| WAF -->|VNet / private VIP| FD
+    C -->|OAuth consent + provision_emit handoff| WAF
+    C -->|OTLP + MI bearer| AZ
+    W -->|HMAC-signed| WAF
+    FD --> OIDC --> RBAC --> RLS
+    FD --> HMACI
+    FD --> OAUTH
+    FD --> SETUP
+    FD --> BEARER -->|monitor.azure.com/.default| AZ
+    W -.read joiner.-> AZ
+```
+
+**Defence in depth:** the **app gate** (`requireRole`, `requireRegionScope`, scope predicates) runs first and denies *loudly* — `403` RFC-9457 body + audit. **DB Row-Level Security** is the ground-truth backstop and denies *quietly* — empty result sets where it disagrees with the app.
+
+> **As-built caveat:** RLS policies are shipped but **inert at runtime** — the app connects as the table owner (owner connections bypass RLS unless `FORCE ROW LEVEL SECURITY`). Until the non-owner DB role lands, the **app-level scope predicates are the live authorization boundary** (`allocationScopePredicate`, `assertProjectScope`, `requireReportScope`). Do not rely on RLS as the sole boundary today.
+
+## Web authentication (Entra OIDC)
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant N as nuxt-oidc-auth
+    participant E as Entra
+    participant H as tryAuth / requireAuth
+    participant DB as Postgres
+
+    B->>N: sign-in
+    N->>E: OIDC (openid profile email offline_access)
+    E-->>N: id_token (oid, email, name)
+    N-->>B: encrypted OIDC cookie (only identity cookie)
+    Note over B,H: per request (Option C — no ts_session bridge)
+    B->>H: request + OIDC cookie
+    H->>H: decrypt, extract oid/email/name
+    H->>DB: lookup teammate by entra_oid
+    alt teammate missing
+        H->>DB: resolveOrCreateTeammate (JIT, ON CONFLICT DO NOTHING)
+        Note right of DB: role=platform-admin if email==BOOTSTRAP_ADMIN_EMAIL else developer<br/>region/org = first seeded#59; winner emits teammate-jit-created
+    end
+    H->>H: is_active check + revocation check (revoked_at vs issuedAt)
+    H-->>B: enriched Session (frozen, cached on event.context)
+```
+
+- Configured in `nuxt.config.ts` under the `entra` provider; OIDC enabled unless `NUXT_OIDC_AUTH_DEV_MODE === 'true'`.
+- Secrets (`clientId`, `clientSecret`, URLs) are build-time placeholders, overridden at boot by `NUXT_OIDC_PROVIDERS_ENTRA_*` env vars — `nuxt.config.ts` is evaluated at build with no secrets present, so reading `process.env` in provider config is deliberately avoided.
+- `userNameClaim = preferred_username`; the optional claims copied into the session are `oid`, `email`, `name`, `preferred_username` and `upn`. The last two carry the sign-in UPN, which is the axis the directory-exclusion policy matches on, and this list is their only source — `user.claims` is populated from it alone, and no `userInfoUrl` is configured. `userNameClaim` is not a substitute: it is read from the access token, which does not reliably carry `preferred_username`.
+- **Session resolution — Option C** (`docs/design/auth-session-cookie-architecture.md`): identity resolved **per request** from OIDC cookie + DB enrichment; the earlier dual-cookie `ts_session` bridge was retired.
+  - `tryAuth(event)` → resolved `Session` or `null` (unauthenticated / enrichment fails).
+  - `requireAuth(event)` → strict gate; `401` problem-details on no session.
+  - Enriched `Session` = `teammateId, email, displayName, role, regionId, orgPath, issuedAt`; **frozen + cached per request** on `event.context.__tokenscope_session` so middleware → `withRequestRls` → route share one DB lookup.
+  - **Revocation:** a session minted before the teammate's `revoked_at` is rejected — and on an assumed identity, the impersonator's own row is checked on the same two axes.
+  - **Deactivation:** a teammate with `is_active = false` resolves no session at all — existing or freshly signed-in, with no timestamp comparison.
+
+### Revocation and deactivation
+
+**Two axes, and they are not the same shape.** `revoked_at` is a *session anchor*:
+it is overloaded (a benign role change or region move bumps it, as do the
+explicit revoke endpoints), so it only clears sessions minted **before** it — the
+same person can sign in again a second later and hold a valid session.
+`is_active = false` is **deactivation**: a durable state that denies every
+credential for that teammate, existing or newly minted, because there is no
+"after" to be on the right side of. Both tests fail closed — a missing teammate
+row, or an `is_active` that is not exactly `true`, denies.
+
+Deactivation is enforced on every credential path, not just the cookie:
+
+| Path | Where |
+|---|---|
+| Cookie session (`tryAuth`/`requireAuth`) | `isRevoked` reads `revoked_at` **and** `is_active` for the primary identity — a missing row denies outright — and again for the impersonator's row when the session carries one (a missing impersonator row is not itself a denial) |
+| OAuth bearer (MCP, the four instance-scoped emit routes) | `requireOAuthBearer` joins `teammate.is_active` and rejects with `invalid_token` |
+| Refresh-token grant | `tm.is_active IS TRUE` is a conjunct of the refresh `UPDATE`, so no match ⇒ `invalid_grant` |
+| Authorization-code exchange | part of `consumeAuthCode`'s compare-and-swap predicate, so a deactivation landing mid-exchange cannot be straddled. A refused code is left **unburned** and reports the same opaque `invalid_grant` as an unknown one — no deactivation oracle |
+| Token issuance (`issueTokens`) | the single choke point through which both the interactive exchange and the durable emit credential (`/setup/redeem`, `/setup/enroll`) mint an `oauth_token` row |
+
+This matters because the **privileged-identity-cleanup** worker's only identity
+mutation is `is_active = FALSE` — it never writes `revoked_at`. On the
+`revoked_at` axis alone a retired account would keep its live cookie session and
+keep refreshing a fresh access token indefinitely.
+
+### Persona override (non-production demo impersonation — sidecar path)
+
+> **Structurally disabled outside demo environments.** This is a non-production
+> *demo* affordance. Its availability is an **allowlist floor**, not a
+> production denylist: demo / act-as / impersonation is enabled **only when the
+> deploy env ∈ {`local`, `sandbox`}** (`shared/env/deploy-env.ts` —
+> `DEMO_CAPABLE_ENVS`). Every other env — `dev`, `staging`, `production`, and
+> `unknown` (a dropped/unrecognised env identity) — **404s BEFORE any flag or
+> caller role is consulted**, so no single env flag
+> (`NUXT_ALLOW_PERSONA_OVERRIDE`, `NUXT_OIDC_AUTH_DEV_MODE`) can re-open
+> impersonation. The mechanism below ships in code and is documented for
+> completeness; in any non-demo env it is refused at the structural floor.
+
+```mermaid
+flowchart TB
+    A["Admin: POST /api/v1/auth/dev-login"] --> FLOOR{env ∈ local/sandbox?<br/>(allowlist floor)}
+    FLOOR -->|no — dev/staging/production/unknown| R404F[404 — env-not-demo-capable<br/>before any flag/role]
+    FLOOR -->|yes| G{evaluatePersonaGate}
+    G -->|override off| R404[404 — override-disabled]
+    G -->|on, no session| R401[401]
+    G -->|on, wrong role| R403[403]
+    G -->|DEV_MODE=true OR<br/>ALLOW_PERSONA_OVERRIDE + Entra admin/global-finops/platform-admin| OK[mint ts_persona_override cookie]
+    OK --> T["tryAuth returns persona identity<br/>+ impersonatorOid/Email/At"]
+    T --> AUD[persona-impersonation audit<br/>fail-closed if insert fails]
+```
+
+- **Allowlist floor first** (`server/auth/persona-override.ts` →
+  `evaluatePersonaGate`): if the env is not demo-capable (`demoCapable=false`,
+  i.e. not `local`/`sandbox`), the gate returns `404` immediately — before any
+  flag or caller role. This replaced an older production-only denylist that only
+  refused the literal string `'production'` and left `dev`/`staging`/`''`
+  failing OPEN.
+- HMAC-signed sidecar cookie `ts_persona_override` (`server/utils/persona-override-cookie.ts`), separate from the OIDC cookie; minted only when the gate is on (i.e. only in a demo-capable env). Wire format `base64url(payload).hex(HMAC-SHA256(payload))`, signed with `NUXT_SESSION_SECRET`; `httpOnly`, `sameSite=lax`, path `/`, `secure` on every deployed env.
+- Behind the floor the gate keys on `NUXT_OIDC_AUTH_DEV_MODE` (true → sidecar is *primary* identity, no Entra) and `NUXT_ALLOW_PERSONA_OVERRIDE` (true + Entra `admin`/`global-finops`/`platform-admin`). The env classification keys on `NUXT_DEPLOY_ENV` (falling back to `NODE_ENV` only to fail closed), **not `NODE_ENV`** alone (which is always `'production'` on deployed containers).
+- Two hardening guards: override honoured only when its `impersonatorOid` matches the live OIDC identity (stale cookie can't elevate another user), and target must be a `DEMO_PERSONAS` member (leaked HMAC secret still can't impersonate an arbitrary teammate). Cleared by `POST /api/v1/auth/stop-impersonating` and logout.
+
+## RBAC — roles & scoping
+
+| Role | Label (`ROLE_LABELS`) | Scope |
+|---|---|---|
+| `developer` | Developer | Own data |
+| `manager` | Manager | Own org subtree (allocations within the org path) |
+| `admin` | **Region admin** | A single home region (region-scoped) |
+| `finance` | **Finance (retired)** | **Retired / unassignable** — kept in the `ROLES` enum only for exhaustiveness / historical rows; **excluded from `SELECTABLE_ROLES`**, never offered in role dropdowns and assigned to no one. Region-scoped finance is served by `admin`; org-wide finance by `global-finops`. |
+| `global-finops` | **Global finance** | Cross-region, org-wide finance / finops |
+| `platform-admin` | Platform admin | Cross-region super-admin — satisfies every gate |
+
+Canonical human-facing labels come from `ROLE_LABELS` (`shared/auth/roles.ts`) —
+`admin` = "Region admin", `global-finops` = "Global finance", deliberately
+distinct from the retired `finance` = "Finance (retired)".
+
+- `requireRole(event, ...allowed)` — variadic; permits if role ∈ `allowed`. `platform-admin` short-circuits every check. `403` RFC-9457 on denial.
+- `requireRegionScope(event, regionId)` — binds an `admin` to their home region; `global-finops`/`platform-admin` are region-unbounded.
+
+Per-resource scope helpers (the *live* boundary while RLS is inert):
+
+| Helper | Effect |
+|---|---|
+| `allocationScopePredicate(tableRef)` | SQL predicate: `global-finops` unbounded; otherwise the project must sit in the caller's region, and an `admin` is bound to that region while a `manager`/`developer` additionally needs the project's cost-owning unit inside their `app.user_org_path` subtree. The region clamp **wraps** the role split rather than sitting beside it. Used by every allocation read and the two allocation writes. |
+| `assertProjectScope(event, project)` | Write-side mirror: `admin` bound to project region; `manager` needs the project in their **own region** *and* its cost-owning unit in their org subtree; `global-finops` unbounded. The region clamp **wraps** the subtree test here too — org-unit paths are unique only per region (`UNIQUE (region_id, code)`), so an ltree prefix match alone would accept a colliding path from another region. Both halves fail as one `403` — the refusal names neither. The sole gate on the four project-assignment routes and the two allocation writes. |
+| `placedBelowRegionRootPredicate()` | The org-placement clamp, ANDed onto every subtree arm above. See below. |
+| `requireReportScope(event, tx, scope)` | The `/reports/*` read gate. Resolves caller + active cost-centre ownership + active **report-access grants**, evaluates `effectiveReportGrants`, and throws the same RFC-9457 `403` as `requireRole`. `requireAuth`-based (identity + an in-query/JS-computed scope) rather than a fixed-role gate — a documented exception to "every gate is `requireRole`". See [Report access grants](#report-access-grants). |
+
+Admin mutations (`server/auth/admin-guards.ts`): `evaluateRoleChange` blocks self-role-change, same-role no-ops, and enforces last-admin-per-region protection; `evaluateRevokeSessions` is always positive (revoking just forces re-sign-in).
+
+### The org-placement clamp
+
+A `manager`'s and a `developer`'s only least-privilege boundary is
+`path <@ current_setting('app.user_org_path')` — their placement's ltree subtree.
+That boundary is worth exactly as much as the placement it is anchored on: a
+teammate homed on a region's **root** org unit sits at a bare label whose subtree
+is *every unit in the region*, so the `<@` test is true for all of them and the
+clamp degenerates into "the whole region".
+
+Two halves close that:
+
+- **Default placement no longer homes on the region root.** Every no-signal
+  placement path — first-SSO JIT, directory provisioning, emit-on-install
+  enrolment, and the admin region reassign — homes the teammate on the region's
+  **`__UNPLACED__` holding node** (`server/auth/placement-home.ts`,
+  create-on-demand and idempotent) rather than the region's `default` BU. A
+  holding node has no children, so the subtree it spans is that node alone — and
+  the predicate below refuses a holding-node placement outright, so an unplaced
+  teammate gets no subtree grant at all.
+- **The predicate refuses a region-root subtree grant.** `placedBelowRegionRootPredicate()`
+  (`server/auth/org-subtree-scope.ts`) is one exported clause, ANDed onto the
+  dev/manager arm of `orgSubtreeScopePredicate`, `managerScopePredicate`,
+  `allocationScopePredicate` and the project-consumption read. It asserts the
+  caller's own placement is a genuine, non-root unit: `unit_type <> 'holding'`
+  **and** `parent_id IS NOT NULL` **and** `code <> 'default'`. The **structural**
+  `parent_id` test is the load-bearing one — a region root is parentless whatever
+  it is named, and `code <> 'default'` alone fails open the moment a region's root
+  is not literally called `default`, which is the case for any region created at
+  runtime. The naming test is kept as defence-in-depth and made a real invariant
+  from the other side: `regions.post.ts` now plants a region's root org unit in the
+  same transaction as the region, and `org-units.post.ts` reserves the `default`
+  code.
+
+> **Product-visible.** A developer or manager who is *currently* placed on a region
+> root sees their Regional and Cost-Centre views collapse from region-wide to their
+> own placement. That is the intended least-privilege outcome and the pilot cohort
+> will notice it. `admin` (region-bounded), `global-finops` and `platform-admin` are
+> unaffected. Separately, the teammate-axis driver CSV export is capped at 100 rows
+> plus an explicit `(all other)` remainder row, so the totals still reconcile but a
+> finance user exporting for every name will not get every name.
+
+### Report access grants
+
+The full RBAC above decides *what a role can ever see*, and the admin roles see
+reports **by their role**: a region `admin` sees their own region, and
+`global-finops` / `platform-admin` see the whole company (all regions, all
+Business Units, the finance pack). On top of that, an admin can **widen** a named
+teammate whose baseline lacks that scope — a region admin included — to
+company-wide reporting, or **revoke** a person's report
+access entirely — per-teammate, revocable, optionally-expiring rows
+(`report_access_grant`, migs 0129 + 0130), without touching anyone's platform
+role. Design: [`docs/design/report-visibility-policy.md`](design/report-visibility-policy).
+
+**To grant report access** (requires Global finance or Platform admin — the
+roster is org-wide only): **Admin → Policies → Report access** → search the
+teammate by name or email → pick the action (*Operational reporting*, *Finance
+reporting*, or *Revoke — no report access*, table below) → optionally set an
+expiry → confirm. It is enforced on the teammate's very next report request; the
+*Reporting* entry appears (or disappears) in their navigation on their next page
+load (the shell caches report metadata for up to an hour). Revoke a specific
+grant row from the same roster — one click; an expired grant stays listed as
+*Expired* until revoked or superseded by a re-grant. Actions are audited
+(`report-access-granted` / `report-access-revoked`). On a fresh install the admin
+roles already see reports by role, so a platform admin needs no self-grant; the
+positive grants and revokes are the per-person overrides on top.
+
+- **Two positive permissions + one deny** (`shared/auth/report-visibility.ts`,
+  `REPORT_ACCESS_GRANT_VALUES`):
+
+  | Value | Effect |
+  |---|---|
+  | `operational` | Widen to the whole-company reporting surface: cross-region access, every region, every Business Unit — including their billed-spend figures. |
+  | `finance` | Widen to the whole-company finance pack (`/reporting?scope=finance`) alone. Names the PACK, not the retired `finance` role. |
+  | `revoke-all` | **Deny.** Remove ALL report access for the teammate — below their role default and below any positive grant (deny-wins). The "administer, no data access" case. Lifting a revoke needs a *different* admin. |
+
+  The two positive grants are independent — a caller can hold either, both, or
+  neither, and a grant never implies its counterpart. None of the three changes
+  the holder's platform role.
+- **Baseline + grant − deny.** `effectiveReportGrants(role, ownsCostCentre,
+  permissions, revoked)` is a role-shaped **baseline**
+  (`developer`/`finance` own-region only, Business Unit tab via ownership;
+  `manager`/`admin` own-region + subtree Business Units; `global-finops` /
+  `platform-admin` the WHOLE COMPANY — all regions, all Business Units, finance)
+  widened **field-wise** by whichever positive permissions the caller's active
+  grants buy, then **zeroed entirely** if an active `revoke-all` is present
+  (**deny-wins**, checked before anything is unioned). A static **WHO-SEES-WHAT
+  matrix** export (baseline and fully-elevated, per persona) drives both the
+  admin-pane preview and the tests, so the preview can never drift from the gate.
+- **Admins see reports by role; a revoke is the only way off.** `global-finops`
+  and `platform-admin` see the whole company by role — no grant needed — and a
+  region `admin` sees their own region by role. There is no cross-region widening
+  for a region admin (the anti-IDOR clamp stays): "all reports" is delivered to
+  the ORG-WIDE roles. The org-wide baseline uses `costCentre: 'all'`, which the
+  resolvers treat as the explicit unbounded path — a literal `TRUE` visibility
+  predicate — never the `orgSubtreeScopePredicate` GUC arm, so the leak class
+  that arm could open is designed out. A specific admin is taken below their role
+  default only by an active `revoke-all` row. A region admin is widened only by
+  an explicit `operational` (cross-region) or `finance` grant.
+- **Two further grant columns — the DRILL contract.** `ReportScopeGrants` also
+  carries `teammate` (`'people-scope' | false`) and `project`
+  (`'membership' | 'member-in-scope' | 'region-wide' | false`), in the same
+  WHO-SEES-WHAT matrix and the same admin preview. `teammate: 'people-scope'`
+  is CC-subtree/self today — a plain `regional: 'own-region'` width does NOT
+  confer it, because a per-person governance view is not a reporting width, and
+  region-leader-sees-whole-region is not expressible until owner decision E1.
+  Both are LEVELS, never admissions: the per-teammate endpoint still requires
+  emit-time homing evidence inside the caller's own frame plus
+  `teammate.is_active`, resolved per request.
+- **Enforcement is `requireReportScope`** (the scope-helper row above), applied
+  to the whole-company region width and the finance report routes; the
+  `regional` and `cost-centre` resolvers take a grant-computed `crossRegion` /
+  `unbounded` flag. `finance` is a plain **boolean** grant — `true` sees the
+  whole-company `/reports/finance` pack (region-unbounded by design); it is held
+  at BASELINE by the org-wide roles (`global-finops` / `platform-admin`), and
+  every other caller — a region `admin` included — reaches it only via an active
+  `finance` grant.
+- **Pure app gate — RLS-inert for report enforcement.** Like every scope
+  helper, `requireReportScope` is the *live* boundary; the GUC/RLS layer is
+  untouched by this feature and inert at runtime (see caveat below), and stays
+  purely role-shaped for surfaces this feature does not touch (`/rollups/*`,
+  `me/*`). The grant is threaded as an explicit JS-computed scope argument, not
+  a GUC change. For the ORG-WIDE roles the whole-company reach is explicit
+  (`costCentre: 'all'` → the resolvers' unbounded arm, a literal `TRUE`
+  visibility predicate, and the project path's own `return null`), so the
+  `orgSubtreeScopePredicate` GUC arm is never on the path.
+  A REGION `admin` stays region-scoped through the ORDINARY path, not a special
+  seam: the `?ou=` drill, the Business Unit list and drill, and project
+  reports-depth all resolve through `orgSubtreeScopePredicate`, which scopes a
+  real org subtree correctly (plus the `regional: 'own-region'` clamp in
+  `resolveRegionalScope`). The three `ownerOnly` / own-region SEALS #251 added
+  fire only for an org-wide role holding no grant — `costCentreScopeOpts` is
+  explicit that "manager / admin / developer callers: always `false`" — and that
+  class no longer exists now the org-wide baseline is `costCentre: 'all'` and
+  `regional: 'all-regions'`. The seals are therefore unreachable today; retiring
+  them is a tracked follow-up. See the design doc's superseded banner.
+- **Read-only blast radius.** On the server the grant module is imported
+  **only** by the reporting query layer, `/api/v1/reports/**` (+ `meta` and a
+  read-only admin diagnostics preview), and the grant CRUD under
+  `/api/v1/admin/report-access/**`; enforcement is pinned per LITERAL endpoint
+  by the 200/403 integration suite rather than by an import scan. It never
+  touches write endpoints, `rollups` mutation paths, `me/*`, or provisioning.
+  Every deny on an unclamped scope (the whole-company region width +
+  `/reports/finance`) is audited (`report-scope-denied`, payload now carrying
+  `permissions`) — those have no in-query backstop, so the audit *is* the
+  record. Opening a NAMED individual's reports-depth page is audited on every
+  request (`report-teammate-viewed`; its CSV export writes the distinct
+  `report-teammate-export`), disclosed on the page itself, and served
+  `Cache-Control: no-store` so a browser-cache hit can never absorb a view or a
+  download. The reporting **client** also imports the two drill rules, to
+  decide whether a name renders as a link or as plain text — a rendering
+  decision only: the server re-resolves the same rules per request, so a
+  client that guessed wrong gets a 403, never a door.
+- **The cost-centre scope block is the grant's own output.** The cost-centre
+  report returns the centres a caller may look at, and it is exactly the list
+  `fetchVisibleCostCentres` produced: the org-subtree predicate OR an active
+  `cou_owner` row (or every centre under an active `operational` grant). Each
+  option reports `owned` — which arm admitted it — so the page can land the
+  reader on the centre they OWN rather than on whichever sorts first, without
+  the browser ever evaluating a grant.
+
+  **Two consequences worth stating.** The filter runs BEFORE the list is
+  returned, so a caller cannot distinguish "this centre does not exist" from
+  "you cannot see it" — deliberate, the same anti-IDOR posture as the drill's
+  single 403, and it means any client-side inference about an ABSENT centre is
+  unsound. And the selector cannot offer a width the endpoint would refuse,
+  because it is rendered from the grant's own list rather than from a role.
+
+- **Which projects a cost-centre owner sees, and against what.** These are two
+  different questions and the page answers both rather than picking:
+  - the **allocation denominator** is homing-derived — `project.cost_owning_unit_id`,
+    the centre that LEADS the project. That is what a budget roll-up must be
+    clamped on, and it stays that way;
+  - the **row** therefore carries BOTH operands: the project's own total (the
+    right figure against its own budget, wherever the spend came from) and
+    *this* centre's share of it (clamped on the usage row's
+    `cost_owning_unit_id`, like every other burn figure on the page).
+
+  **Not yet built, and named so it is not assumed:** the evidence annex's
+  membership-derived VISIBILITY rule — a cost-centre owner seeing every project
+  with ≥1 member in their centre, including projects another centre leads. The
+  shipped listing is homing-derived. Widening it is a denominator decision, not
+  a filter change, and it is open.
+
+- **Admin surface — org-wide only, end to end.** `GET/POST
+  /api/v1/admin/report-access` + `DELETE .../{id}` — every one is
+  `requireRole('global-finops')` (`platform-admin` passes any `requireRole`
+  gate) with **no region-admin read access at all**: a per-teammate grant
+  roster is company-wide PII, a narrower surface than the retired org-wide
+  dial (whose GET a region admin could read). POST is CSRF-protected, requires
+  an active non-provisional target, and 409s on a live duplicate; DELETE is a
+  soft revoke (history preserved). Editable at Admin → Policies → Report
+  access; the retired `/admin/policies/report-visibility` path redirects
+  there. A role demotion does **not** retract an already-active grant
+  (designed persistence — a grant is keyed on teammate id alone); the roster
+  shows each holder's current role so a stale grant is visible, and
+  revocation is one click.
+
+## Row-Level Security (RLS)
+
+Four session GUCs set per transaction via `withRlsContext` / `withRequestRls` using `SET LOCAL` (settings vanish on transaction return; next checkout doesn't inherit):
+`app.user_region_id`, `app.user_org_path`, `app.user_role`, `app.user_teammate_id`.
+
+- `withRequestRls(event, fn)` resolves the session via `requireAuth`, maps `platform-admin` → unbounded `global-finops` at the RLS layer (every policy already treats `global-finops` as org-wide), runs `fn` in the scoped transaction.
+- Shipped policies (e.g. `allocation_admin_only`, `allocation_manager_scope`) read these GUCs.
+- **Inert today** under the owner connection (see caveat above) — app-level scope predicates are the live boundary until the non-owner role ships.
+
+**What the policies say** (correctness of the inert layer — none of this changes runtime behaviour):
+
+- **Role lists are converged.** `admin` is a **region-scoped** role, so it must never appear in an *unscoped* bypass disjunct — one that grants reach into every other region. About twenty such clauses, written across the `0002`-era migrations and their successors, read `('global-finops', 'admin')`; `0098_rls_policy_convergence.sql` `ALTER POLICY`s every one of them to `('global-finops', 'platform-admin')`. Two deliberate non-changes: `session_quarantine_self_scope` keeps `admin` in its own `region_id = … AND role IN (…)` arm (that arm was never unbounded — only its separate unconditional bypass was, and that one is converged), and `directory_exclusion_pattern_write` is untouched because that table has no `region_id` column at all, making it global config rather than a region bypass — a narrower question about who may write global exclusion policy, still open.
+- **New policies on three previously-uncovered tables** — `org_unit`, `teammate`, `oauth_token` — each mirroring the app-level predicate it backstops (`orgSubtreeScopePredicate`, `managerScopePredicate`'s teammate adaptation, and the `requireOAuthBearer` / region-scoped revoke-sessions pair respectively). 35 tables still have **no policy at all**; a policy-less table denies every row to a non-owner, so those are part of why `FORCE` cannot be flipped yet.
+- **One definition of the org boundary.** Five policies hard-coded the pre-clamp `path <@ current_setting('app.user_org_path')` test with no gate on whether the caller's own placement is a genuine subtree home rather than the region root. They now carry `placed_below_region_root()`, a `STABLE SECURITY DEFINER` function that mirrors `placedBelowRegionRootPredicate()` conjunct-for-conjunct (`SECURITY DEFINER` here is not a privilege grant — it is what breaks the self-referential recursion the predicate would otherwise cause inside `org_unit`'s own policy). Without it the two layers would encode different boundaries, which is exactly the drift the "cite the app predicate you mirror" convention exists to prevent.
+- **CI no longer certifies a control production lacks.** Both integration suites that create a non-owner role to exercise policies (`tests/integration/db/rls.test.ts`, `tests/integration/workers/aggregate-rollup.test.ts`) now *also* assert the **production topology** — that the owner connection bypasses RLS entirely and sees every row. Previously a green suite proved only that the policies would work under a role no deployed environment has.
+
+## MCP/CLI auth + telemetry (OAuth 2.1)
+
+```mermaid
+sequenceDiagram
+    participant Dev as Signed-in dev (browser)
+    participant API as TokenScope
+    participant CLI as Claude Code (MCP client)
+    participant AZ as Azure Monitor
+
+    CLI->>API: POST /api/v1/mcp (no token)
+    API-->>CLI: 401 + WWW-Authenticate (resource_metadata)
+    CLI->>Dev: open browser → /oauth/authorize (consent page)
+    Dev->>API: Approve → POST /oauth/authorize (cookie + CSRF) → { redirect_url }
+    CLI->>API: POST /oauth/token (code + PKCE verifier)
+    API-->>CLI: access token (tokenscope.read + tag) — MCP tools work
+    Note over CLI: tokenscope-setup prompt → provision_emit (read-scoped)
+    CLI->>API: provision_emit → short-TTL one-time handoff code (NOT the secret)
+    CLI->>API: POST /api/v1/setup/redeem { handoff_code } (handoff IS the auth)
+    Note right of API: consumeEmitHandoff: UPDATE … WHERE consumed_at IS NULL<br/>RETURNING → replay/concurrent = 0 rows → 401
+    API-->>CLI: durable emit credential + OTel config → ~/.claude/settings.json
+    Note over CLI: unassigned provision omits project.code_hash → untagged-spend worklist
+    loop telemetry (per session, ~29-min refresh)
+        CLI->>API: GET /api/v1/instances/[instanceId]/bearer (OAuth emit Bearer)
+        API-->>CLI: Azure MI bearer (monitor.azure.com/.default)
+        CLI->>AZ: OTLP + MI bearer
+    end
+```
+
+### OAuth 2.1 consent (read + tag)
+
+- The MCP client runs a client-initiated PKCE (S256) authorization-code flow against `/api/v1/oauth/{authorize,token,register,revoke}`. The **GET `/oauth/authorize`** gates the Entra session and validates `client_id`/`redirect_uri`, then 302s to the consent page (`app/pages/oauth/authorize.vue`); **POST `/oauth/authorize`** is the grant — the one cookie-bearing OAuth endpoint, so it **requires `assertSameOrigin`** (the cookieless token/register/revoke endpoints deliberately skip CSRF). It reuses `issueAuthCode` (teammate-bound, PKCE-carried).
+- Tokens are stored as HMAC hashes only (`oauth_token`); the raw value is returned once. Refresh is **non-rotating** — revoke (not rotation) is the control (ADR-0005). `requireOAuthBearer` joins `teammate.revoked_at` for the E2 revocation cascade and `teammate.is_active` for deactivation ([Revocation and deactivation](#revocation-and-deactivation)).
+- The granted scopes are `tokenscope.read` + `tokenscope.tag` (MCP tools). The separate `tokenscope.emit` credential is provisioned via the handoff below, never granted directly to the consent.
+- **Consent is refused on an assumed identity.** `POST /oauth/authorize` returns a JSON `403 access_denied` when the session carries a persona override, before the client/`redirect_uri` lookup, so the refusal cannot become a redirect and no code is issued. An OAuth consent mints a teammate-bound code that becomes a durable access/refresh token; granting one while acting as someone else would leave a credential outliving the impersonation and carrying the impersonated teammate's identity. (Persona override is confined to the demo-capable envs `local` and `sandbox` — see [Persona override](#persona-override-non-production-demo-impersonation--sidecar-path) — so no environment that authenticates against Entra reaches this refusal; it is what holds the property if impersonation is ever enabled on one that does.)
+
+### Device emit provisioning (secret-isolating handoff)
+
+The everyday self-service connect path (sequence above). The read-scoped `provision_emit` MCP tool locates-or-creates the device's `instance_attestation` and mints a **short-TTL (~5 min) one-time handoff code** in `emit_handoff` — it does **not** return the durable emit credential, so the broadly-readable secret never enters the LLM's context. A local helper redeems the handoff at **`POST /api/v1/setup/redeem`** (handoff-is-auth, no cookie/CSRF, like `/bearer`), single-use enforced atomically via `consumeEmitHandoff`'s conditional `UPDATE … RETURNING`. Redeem mints the durable `tokenscope.emit` credential (scope never widened) bound to the instance — rotating out any prior live emit credential for that device — and returns the OTel bundle. This read→emit crossing is the single audited exception to the read/emit wall (ADR-0005 E1).
+
+### Azure Monitor ingest bearer
+
+- `GET /api/v1/instances/[instanceId]/bearer` (`server/auth/obo.ts`) returns an Azure Entra token scoped to `https://monitor.azure.com/.default`. Despite the filename this is **not** a per-developer On-Behalf-Of flow — it is an **app-level Managed Identity token** (same token every session), from the container app's user-assigned MI holding *Monitoring Metrics Publisher* on the Data Collection Rule.
+- Gates issuance on the OAuth `tokenscope.emit` access token (the bound teammate must own the instance), then returns the MI-minted token; refreshed within Claude's ~29-min headers-helper window. Each mint doubles as an authenticated heartbeat for the heartbeat-coverage check. Cached app-wide with a 5-min refresh skew + single-flight guard (racing `/bearer` requests collapse onto one `getToken`).
+- **The emit credential is bound to its device at USE, not only at mint.** `oauth_token.instance_id` is written when the credential is minted, but the four instance-scoped routes (`/bearer`, `/health`, `/end`, `/project-resolve`) never *read* it — so any of a teammate's own emit credentials could drive any of that teammate's other instances. `requireOAuthBearer` now takes the target instance and rejects a **mismatched** binding with a `401 invalid_token`. A **NULL** binding stays permissive and logs: `oauth_token.instance_id` is `ON DELETE SET NULL`, so deleting an attestation silently de-binds a live credential, and read/tag grants are never instance-bound at all. This is what makes [ADR-0008](decisions/0008-emission-spoof-detection-and-quarantine) §2's anti-spoof claim — *"a cross-instance spoofer cannot mint a bearer for a victim's instance"* — true; before the at-use check it was an assertion the code did not enforce.
+- Rationale (inline STRIDE note): token is **write-only, narrow-scope** — ingests to one DCR only, so leakage caps at ingest noise, not exfiltration; per-developer Azure RBAC is unnecessary for telemetry.
+- `NUXT_AZURE_MONITOR_AUTH` mode: `'mi'` (real `ManagedIdentityCredential`, optional `NUXT_AZURE_MI_CLIENT_ID`; needs Azure IMDS), `'static'` (`NUXT_AZURE_MONITOR_STATIC_BEARER` verbatim — local/test seam), else deterministic mock. **Static mode is guarded in production** — throws unless `NUXT_ALLOW_STATIC_BEARER=1`, so a copy-pasted non-production config can't ship a live operator credential.
+
+## The emit channel is untrusted — spoof detection, quarantine, and the read→emit wall
+
+The `tokenscope.emit` credential is the **most broadly-readable secret in the
+system**: it lives in `~/.claude/settings.json` on every host (and every CW
+sharing that host), so anyone with read access to that file/host holds it. The
+OTLP records it writes land in an **Azure Monitor / Log Analytics Workspace
+(LAW)** that is **effectively public-write within the org**. The emit channel is
+therefore **UNTRUSTED**: anyone holding an emit token (or LAW write access) can
+hand-write **spoofed** `attribution_record` rows claiming a victim's
+`tokenscope.instance_id`, `project.code_hash`, and email — rows that land
+*provisionally* "assigned to you."
+
+We **deliberately do not** defend this by trusting the wire or signing per record
+— emitted telemetry is transitionary, reconciled data, not budget truth, and a
+signing collector / proof-of-possession was rejected as over-engineering
+([ADR-0005](decisions/0005-durable-emission-auth-and-attestation),
+[ADR-0008](decisions/0008-emission-spoof-detection-and-quarantine)). The
+defense is **revoke + detect + reconcile**, behind strict **emit-credential
+isolation**.
+
+### Emit-credential isolation — the read→emit one-way wall (HARD INVARIANT)
+
+The broadly-readable emit credential is strictly walled from **every** privileged
+surface. The wall is the **per-token-row scope** (`requireOAuthBearer` returns the
+row's scope): an `tokenscope.emit`-only bearer is **rejected** by every MCP tool,
+every `/api/v1/me/*` read, and every `/api/v1/admin/*` route (`insufficient_scope`
+/ 401/403). Consent (`POST /oauth/authorize`) runs on the Entra browser session,
+not a bearer, so an emit bearer **cannot authenticate a user** either.
+
+- **The only sanctioned crossing is one-way `read → emit`:** a logged-in user's
+  read token provisioning *their own* device via the audited `provision_emit`
+  tool. `emit → read/tag/session` is **never** possible — a leaked emit token
+  cannot read data, tag a session, or bootstrap privilege, and cannot even
+  provision *another* emit credential (`provision_emit` requires read).
+- **No privileged surface derives authority from any emitted field.** Budget,
+  membership, identity, and authz come from the **authenticated** paths (session /
+  read+tag user token, ownership-checked `tag_session`, the consent flow) and the
+  **unspoofable instance attestation** — never from a `project` / `email` /
+  `activity` value that arrived over OTel.
+
+A leaked emit token can therefore **spoof telemetry** (handled below) but can
+**never** read, tag, or act.
+
+### Detection — authenticated-heartbeat coverage + quarantine
+
+Each successful `/bearer` mint stamps `instance_attestation.last_bearer_at` — an
+**authenticated heartbeat**: unspoofable proof that the instance's **true owner**
+held a valid emit credential at time T. The mint requires the owner's OAuth
+`tokenscope.emit` token *bound to that instance* — checked at use, not merely
+recorded at mint (see the bearer section above) — so a **cross-instance spoofer
+cannot mint a bearer for a victim's instance.**
+
+A background worker (`server/workers/heartbeat-coverage.ts`, table
+`session_quarantine`, migration `0032`) computes per session whether the emitted
+spend window `[MIN(ts_event), MAX(ts_event)]` is **covered** by the owner's
+authenticated-live window `[ts_start, COALESCE(ts_actual_end, last_bearer_at) +
+grace]` (grace ~35 min, comfortably over the ~29-min refresh cadence). Spend with
+**no covering heartbeat** is flagged **QUARANTINED / "unverified spend"** and
+surfaced at `GET /api/v1/me/quarantined-spend` (teammate-scoped: `requireAuth` +
+RLS + an explicit `teammate_id` filter) and to the reconciliation reviewer.
+
+- **Catches:** the **cross-instance spoof** — records claiming a victim's
+  `instance_id` written by someone who cannot mint that instance's bearer → no
+  covering heartbeat → quarantined **early**, before reconciliation (which lags
+  ~1h+).
+- **Does NOT catch:** full emit-credential **theft** — if the attacker steals the
+  victim's emit credential, *their* `/bearer` mints stamp a heartbeat **as the
+  victim**, so the spend looks covered. That residual stays on **revoke** (revoke
+  the leaked grant) **+ reconcile** (theft-inflated spend that doesn't match real
+  API usage is wiped).
+- **Quarantine is INFORMATIONAL ONLY** — it **never** auto-revokes or
+  auto-deletes; it is early-warning + an audit trail (a `spend-quarantined` audit
+  event on first detection, explicitly tagged non-enforcement). **Reconciliation
+  against Anthropic actuals is the only thing that wipes spend.** A historical-data
+  guard (`last_bearer_at IS NULL`) excludes instances that never minted a heartbeat
+  so pre-rollout spend is never quarantined retroactively.
+
+### Reconcile + revoke
+
+**Reconcile** against the Anthropic Analytics API actuals is the **truth /
+backstop** — spend that does not reconcile to real recorded usage is **wiped**;
+the wire is never the source of truth. **Revoke** ends an emit grant
+(user self-service or admin); revoking it ends the instance's emission via the
+revoke ↔ instance cascade (sets `ts_actual_end`). Detection (quarantine /
+went-silent) **feeds** the revoke decision — it never performs it.
+
+## Internal worker trigger (machine-to-machine HMAC)
+
+```mermaid
+sequenceDiagram
+    participant S as External scheduler (cron job)
+    participant V as verifyInternalRequest
+    participant Wk as Worker (joiner / reconcile / GC)
+
+    S->>S: sign — HMAC-SHA256 over<br/>{timestamp}<br/>{METHOD}<br/>{path}<br/>{sha256(body)}
+    S->>V: POST /internal/run-worker/{name}<br/>X-Internal-Signature (hex)<br/>X-Internal-Timestamp (unix s)
+    V->>V: timestamp within ±300s? constant-time signature compare
+    alt any failure (missing/malformed/stale/wrong)
+        V-->>S: identical 401 (prober can't distinguish)
+    else valid
+        V->>Wk: run
+    end
+```
+
+- `verifyInternalRequest` (`server/auth/internal-request.ts`). Key `NUXT_INTERNAL_WORKER_HMAC_KEY` is **deliberately separate** from `NUXT_HMAC_SESSION_KEY` — blast-radius separation (leaked worker key can't replay user sessions, vice-versa).
+- Both keys require ≥32 chars and ≥3.5 bits/byte Shannon entropy (long-but-trivial keys rejected).
+
+## CSRF protection
+
+`assertSameOrigin` (`server/auth/csrf.ts`) on `POST`/`PUT`/`PATCH`/`DELETE`:
+
+| Origin / Referer | Result |
+|---|---|
+| Present + mismatched | `403` |
+| Present + matching | allowed |
+| Both absent | allowed (server-to-server / CLI / curl don't ride a stolen browser cookie) |
+
+- Matters because the OIDC cookie is `sameSite=lax` (blocks cross-site XHR, not top-level form POSTs).
+- **Expected origin is the PUBLIC origin**, resolved through the single chokepoint `getPublicRequestURL` (`server/utils/public-url.ts`) — the same function CSRF, the bearer/OTLP endpoints, and the OAuth metadata all route through. Resolution order:
+  1. **Pinned `appPublicOrigin`** (`APP_PUBLIC_ORIGIN`) — when an upstream WAF/proxy fronts the app under a fixed hostname, the app **pins its public origin from config**. This is deliberately independent of `Host`/`X-Forwarded-*`, so same-origin matching is correct **whether the proxy preserves or rewrites the `Host` header** — no reliance on the WAF forwarding the original Host.
+  2. **`X-Forwarded-Host`** — honoured **only when `AZURE_FRONT_DOOR_ID` is set** (the same gate as `require-front-door`, inside which every request already carries a matching `X-Azure-FDID`, so the forwarded header is trustworthy). Trusting it otherwise would allow header-injection origin forgery. Even inside that gate the **last** hop is taken, never the first: each proxy *appends* its own value, so hop 1 is whatever the client sent and hop N is what Front Door itself set. (h3's own `xForwardedHost` option takes hop 1, which is why this is resolved by hand.)
+  3. Otherwise the request's own Host (local dev / no proxy).
+- **Scheme** is resolved from `X-Forwarded-Proto` **unconditionally**, Front Door or not: TLS always terminates upstream of this process, so `connection.encrypted` is structurally false inside the container and is never the right signal. Absent the header (genuine local dev) it falls through to the request's own scheme. The two cacheable discovery documents (`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`) send `Vary: X-Forwarded-Host, X-Forwarded-Proto, Host` so a shared cache in front of them cannot serve one origin's issuer to another's client.
+- **WAF-fronted deployments** (no per-app AFD): set `appPublicOrigin` to the public hostname the WAF exposes. Same-origin validation then uses the user-facing origin, not the internal Container Apps FQDN — with no dependency on the WAF's Host-forwarding behaviour. (The Insight dev value is in your deployment's own configuration.)
+- Token-is-auth endpoints (`/setup/redeem`, `/bearer`) and the cookieless OAuth endpoints (`/oauth/token`, `/oauth/register`, `/oauth/revoke`) have **no** CSRF check — they carry no cookie. (The cookie-bearing `POST /oauth/authorize` consent grant **does** assert same-origin.)
+
+## Network — edge & ingress
+
+TokenScope supports two edge topologies, selected by `enableFrontDoor` /
+`AZURE_FRONT_DOOR_ID`:
+
+**VNet-integrated mode (no per-app Front Door).** The network perimeter — **VNet +
+an upstream WAF/edge** — is the edge control:
+
+- The ACA environment is **internal** (private VIP), not publicly reachable. An
+  **upstream WAF** is the public entrypoint; traffic reaches the app over the
+  VNet, so the `*.azurecontainerapps.io` FQDN is not exposed to the internet.
+- `require-front-door` middleware (`server/middleware/require-front-door.ts`) is
+  therefore **inert**: `AZURE_FRONT_DOOR_ID` is unset, so it is a deliberate no-op
+  and the app is reachable over the VNet. The network perimeter (internal ingress
+  + WAF), not a header check, is the edge control here.
+- `AZURE_FRONT_DOOR_REQUIRED=true` overrides that no-op: with the flag set and no
+  FDID wired, the middleware **refuses every request** except `EXCLUDED_PATHS`
+  instead of falling through. It exists so an operator can close the phase-1/2
+  window explicitly ("no AFD id yet, but direct access must not be allowed")
+  without the middleware ever *inferring* "this looks like production" on its own.
+  Unset preserves the exact three-phase no-op, which initial provisioning depends
+  on. **This is the code half only — no environment's infra parameters set it, or
+  set a real `AZURE_FRONT_DOOR_ID`, so nothing enforces on it today.**
+
+**Front-Door-fronted mode.** The header-check mechanism still ships for
+environments that front the app with a per-app Azure Front Door:
+
+- When `AZURE_FRONT_DOOR_ID` is populated, the middleware rejects any request
+  lacking a matching `X-Azure-FDID` header (the AFD instance ID injected by Front
+  Door) — for that topology, ingress stays public and protection is by header
+  check rather than private networking.
+- **Phased** via `AZURE_FRONT_DOOR_ID`: unset/empty (dev / non-AFD) → deliberate no-op; populated → enforces, direct-to-origin → `403`.
+- `/api/health` is **exempt** — Container Apps' internal LB probes it directly (blocking it would loop-restart replicas).
+- Plain equality compare (AFD ID is DNS-discoverable, not a secret); logs record only path + a coarse header-present signal, never the expected/received ID.
+
+## Audit logging
+
+- All security-relevant actions go through `recordAuditEvent` (`server/db/audit.ts`), the single allocation point for the **append-only** `audit_event` table. A DB trigger blocks `UPDATE`/`DELETE` — written rows are immutable. Handlers must never insert directly.
+- Events: `teammate-jit-created`, `session-attested`, `emit-handoff-minted`, `emit-provisioned`, `persona-impersonation`, `report-access-granted`, `report-access-revoked` (incl. an `expired-superseded` reason on an automatic re-grant supersede), `report-scope-denied` (payload carries `permissions`), admin mutations (incl. grant revocation). Each row carries actor (teammate id or system), subject, payload, optional IP / user-agent.
+
+## Known gaps
+
+Each of these has a disposition in the [Security Overview](Security-Overview)
+risk register; this is the mechanism-level view of the same list.
+
+- **CSP `style-src` allows `'unsafe-inline'`** (`nuxt.config.ts`) — baseline gap `@nuxt/ui` v4 requires for injected styles. Rest of CSP is tighter: `frame-ancestors 'none'` (clickjacking — never iframed by design), constrained `img-src`/`font-src`.
+- **RLS is inert at runtime** under the owner DB connection; app-level scope predicates are the live boundary until the non-owner role ships. The policies are converged and three more tables are covered, but flipping `FORCE` today would break the 47 API handlers and all 19 RLS-touching workers that set no GUCs — their reads would return empty and their writes would error. A CI check pins the handler count so the debt cannot grow.
+- **Origin enforcement is not running anywhere.** `AZURE_FRONT_DOOR_REQUIRED` ships in code; no environment sets it, and none supplies a real `AZURE_FRONT_DOOR_ID`. The same emptiness leaves nuxt-security's global rate limiter keyed on a spoofable forwarded hop.
+- **`appPublicOrigin` is pinned in dev only.** `dev.bicepparam` is the only parameter file that sets it, and it is also the only environment this repo deploys; anything stood up from the `example-*` templates derives its public origin from forwarded headers instead. That origin is baked into every device's durable emit credential and the OAuth issuer.
+- **Postgres connections encrypt but do not authenticate the server.** The `verify-full` change and a single connection factory are in code and the pre-flight **warns**; it takes effect only on an `infra.yml` apply that rewrites the `DATABASE_URL` secret.
+- **The anonymous OAuth registration ceiling is per-process.** The per-source sliding window is an in-memory counter, so it is one ceiling per replica, not one per deployment. The global client cap and the 1-hour abandonment sweep are what actually bound it.
+- **A live emit handoff code appears in the agent transcript** for its ~5-minute, single-use, instance-bound life. That is the accepted cost of keeping the *durable* credential out of the LLM channel entirely.
