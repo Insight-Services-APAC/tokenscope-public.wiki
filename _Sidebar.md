@@ -8,6 +8,8 @@
   - [Terminology](Architecture#terminology)
 - [Data Flow](Data-Flow) — where a dollar comes from
 - [Data Lineage](Data-Lineage) — tables, columns, invariants
+- [Attributed and Billed](Attributed-and-Billed) — the trust model
+- [Design Decisions](Design-Decisions) — the decision records, as they stand
 - [Data Model](Data-Model)
 - [Reporting](Reporting)
 - [API Reference](API-Reference)
