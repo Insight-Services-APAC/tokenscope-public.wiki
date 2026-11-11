@@ -2,6 +2,8 @@
 
 **[Home](Home)**
 
+- [Using TokenScope](Using-TokenScope)
+
 ## Engineering wiki (built spec)
 
 - [Architecture](Architecture)
